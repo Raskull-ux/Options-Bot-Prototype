@@ -31,10 +31,35 @@ from lib.finnhub_client import FinnhubClient, FinnhubError
 from lib.black_scholes import implied_vol
 from lib.symbol_filter import load_excluded_symbols
 from lib.vix_term import fetch_vix_term
+from lib.market_clock import now_et, latest_closed_session
 
 
 def log(msg: str) -> None:
     print(f"[{datetime.now(timezone.utc).isoformat()}] {msg}", flush=True)
+
+
+# The 4:00 PM close is final in the free (15-minute delayed) feed a little after 4:15 PM ET.
+CLOSE_SETTLE = timedelta(minutes=20)
+
+
+def last_finished_session(client=None, now=None) -> str:
+    """Date (YYYY-MM-DD) of the newest trading day whose daily bar is final.
+    GitHub's backup cron often starts hours late, sometimes during market hours (Dec 2 at 11:55 AM ET).
+    Without this, that run stored a half-day candle as the day's bar and flagged 'unusual activity' from it."""
+    now = now or now_et()
+    return latest_closed_session(now - CLOSE_SETTLE, client).isoformat()
+
+
+def drop_unfinished_bars(bars_by_symbol: dict[str, list[dict]], last_done: str) -> tuple[dict[str, list[dict]], int]:
+    """Remove bars dated after last_done (today's still-forming candle). Returns (bars, number dropped)."""
+    out: dict[str, list[dict]] = {}
+    dropped = 0
+    for sym, bars in bars_by_symbol.items():
+        keep = [b for b in bars if str(b.get("t", ""))[:10] <= last_done]
+        dropped += len(bars) - len(keep)
+        if keep:
+            out[sym] = keep
+    return out, dropped
 
 
 def merge_csv(path: str, new_rows: list[dict], subset_keys: list[str]) -> int:
@@ -360,6 +385,10 @@ def main() -> int:
     except AlpacaError as e:
         log(f"FATAL: light bar pull failed: {e}")
         return 1
+    last_done = last_finished_session(alpaca)
+    light_bars, n_drop = drop_unfinished_bars(light_bars, last_done)
+    if n_drop:
+        log(f"  -> market not closed yet: ignored {n_drop} still-forming bars after {last_done}")
     light_df = bars_dict_to_long_df(light_bars)
     metrics = compute_screen_metrics(light_df)
     metrics = apply_liquidity_and_activity_flags(metrics)
@@ -400,6 +429,8 @@ def main() -> int:
             deep_bars["SPY"] = spy_long["SPY"]
     except AlpacaError as e:
         all_errors.append(f"SPY long-history pull failed: {e}")
+
+    deep_bars, _ = drop_unfinished_bars(deep_bars, last_done)
 
     bar_rows = []
     for symbol, bars in deep_bars.items():
