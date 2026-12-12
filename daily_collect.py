@@ -21,7 +21,7 @@ back to the repo so history survives between runs.
 import os
 import sys
 import traceback
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time, timedelta, timezone
 
 import pandas as pd
 
@@ -31,10 +31,42 @@ from lib.finnhub_client import FinnhubClient, FinnhubError
 from lib.black_scholes import implied_vol
 from lib.symbol_filter import load_excluded_symbols
 from lib.vix_term import fetch_vix_term
+from lib.market_clock import now_et, latest_closed_session, is_trading_day
 
 
 def log(msg: str) -> None:
     print(f"[{datetime.now(timezone.utc).isoformat()}] {msg}", flush=True)
+
+
+# The 4:00 PM close is final in the free (15-minute delayed) feed a little after 4:15 PM ET.
+CLOSE_SETTLE = timedelta(minutes=20)
+
+
+def last_finished_session(client=None, now=None) -> str:
+    """Date (YYYY-MM-DD) of the newest trading day whose daily bar is final.
+    GitHub's backup cron often starts hours late, sometimes during market hours (Dec 2 at 11:55 AM ET).
+    Without this, that run stored a half-day candle as the day's bar and flagged 'unusual activity' from it."""
+    now = now or now_et()
+    return latest_closed_session(now - CLOSE_SETTLE, client).isoformat()
+
+
+def market_open_now(client=None, now=None) -> bool:
+    """True between the 9:30 AM open and the settled close on a trading day. Option quotes taken then belong to
+    no finished session, so the IV snapshots wait for the evening run."""
+    now = now or now_et()
+    return is_trading_day(now.date(), client) and time(9, 30) <= now.time() < (datetime.combine(now.date(), time(16, 0)) + CLOSE_SETTLE).time()
+
+
+def drop_unfinished_bars(bars_by_symbol: dict[str, list[dict]], last_done: str) -> tuple[dict[str, list[dict]], int]:
+    """Remove bars dated after last_done (today's still-forming candle). Returns (bars, number dropped)."""
+    out: dict[str, list[dict]] = {}
+    dropped = 0
+    for sym, bars in bars_by_symbol.items():
+        keep = [b for b in bars if str(b.get("t", ""))[:10] <= last_done]
+        dropped += len(bars) - len(keep)
+        if keep:
+            out[sym] = keep
+    return out, dropped
 
 
 def merge_csv(path: str, new_rows: list[dict], subset_keys: list[str]) -> int:
@@ -188,10 +220,15 @@ def pick_atm_strikes(contracts: list[dict], spot: float, n_each_side: int) -> se
     return set(strikes[lo:hi])
 
 
-def collect_iv_snapshots(client: AlpacaClient, priority_symbols: list[str]) -> tuple[list[dict], list[str]]:
+def collect_iv_snapshots(client: AlpacaClient, priority_symbols: list[str],
+                         session_date: str | None = None) -> tuple[list[dict], list[str]]:
+    """Option quotes stop updating at the close, so a snapshot belongs to the last finished session.
+    It used to be dated by the UTC calendar day, so a 9:58 PM ET Friday run was saved as Saturday and a
+    4:50 AM run as the coming session, which also skewed DTE and gave the IV rank fake extra days."""
     errors: list[str] = []
     rows: list[dict] = []
-    today = datetime.now(timezone.utc).date()
+    today = (datetime.strptime(session_date, "%Y-%m-%d").date() if session_date
+             else datetime.strptime(last_finished_session(client), "%Y-%m-%d").date())
 
     for symbol in priority_symbols:
         try:
@@ -360,6 +397,10 @@ def main() -> int:
     except AlpacaError as e:
         log(f"FATAL: light bar pull failed: {e}")
         return 1
+    last_done = last_finished_session(alpaca)
+    light_bars, n_drop = drop_unfinished_bars(light_bars, last_done)
+    if n_drop:
+        log(f"  -> market not closed yet: ignored {n_drop} still-forming bars after {last_done}")
     light_df = bars_dict_to_long_df(light_bars)
     metrics = compute_screen_metrics(light_df)
     metrics = apply_liquidity_and_activity_flags(metrics)
@@ -401,6 +442,8 @@ def main() -> int:
     except AlpacaError as e:
         all_errors.append(f"SPY long-history pull failed: {e}")
 
+    deep_bars, _ = drop_unfinished_bars(deep_bars, last_done)
+
     bar_rows = []
     for symbol, bars in deep_bars.items():
         for b in bars:
@@ -429,7 +472,11 @@ def main() -> int:
     priority_symbols = ["SPY"] + [x for x in priority["symbol"].tolist() if x != "SPY"]
     priority_symbols = priority_symbols[: config.IV_SNAPSHOT_DAILY_CAP]
     log(f"Sampling approximate IV for {len(priority_symbols)} priority symbols (cap={config.IV_SNAPSHOT_DAILY_CAP})...")
-    iv_rows, iv_errors = collect_iv_snapshots(alpaca, priority_symbols)
+    if market_open_now(alpaca):
+        log("  -> market is open: skipping IV snapshots (they would be midday quotes); the evening run takes them")
+        iv_rows, iv_errors = [], []
+    else:
+        iv_rows, iv_errors = collect_iv_snapshots(alpaca, priority_symbols, session_date=last_done)
     all_errors += iv_errors
     iv_total = merge_csv(config.IV_SNAPSHOTS_FILE, iv_rows, subset_keys=["snapshot_date", "contract_symbol"])
     log(f"  -> {len(iv_rows)} snapshot rows this run, {iv_total} total in file, {len(iv_errors)} errors")
