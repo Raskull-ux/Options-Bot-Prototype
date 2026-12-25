@@ -1,0 +1,25 @@
+name: Health check
+
+# Fails (and GitHub emails the repo owner) when the nightly data is behind the last finished
+# session. Reads only the committed files: no keys, posts nothing.
+on:
+  workflow_dispatch:
+  schedule:
+    # 02:30 UTC Tue-Sat = 9:30 PM EST / 10:30 PM EDT, well after the 4:45 PM ET collection.
+    # GitHub may start this late; that only makes the check more forgiving.
+    - cron: "30 2 * * 2-6"
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install pandas
+      - run: python health_check.py
